@@ -1,9 +1,17 @@
-Backend/.env
+# Secrets
+.env
+.env.local
+
+# Installed and generated files
 node_modules/
 dist/
-Backend/dist/
-frontend/.next/
-frontend/out/
-frontend/node_modules/
-.DS_Store
+.next/
+out/
 *.log
+
+# Local database
+Backend/.mongo/
+
+# Editor and system files
+.vscode/
+.DS_Store
