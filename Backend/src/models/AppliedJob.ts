@@ -26,6 +26,12 @@ const AppliedJobSchema = new mongoose.Schema(
             type: Date,
             default: Date.now,
         },
+        // Last AI-written summary. "key" identifies the CV and job versions it was written for.
+        aiSummary: {
+            text: String,
+            model: { type: String },
+            key: String,
+        },
     },
     { timestamps: true }
 );

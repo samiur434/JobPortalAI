@@ -1,60 +1,47 @@
-import express from "express";
+import express, { Response } from "express";
 import multer from "multer";
-import { HfInference } from "@huggingface/inference";
-import Embedding from "../models/Embedding";
-import { authMiddleware, AuthRequest } from "../middleware/auth";
+import { PDFParse } from "pdf-parse";
+import { AuthRequest, candidateOnly } from "../middleware/auth";
+import { rateLimit } from "../middleware/rateLimit";
+import { buildCvProfile, getCvProfile, StoredProfile } from "../services/profiles";
 
 const router = express.Router();
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
 
-// Import pdf-parse correctly for v2
-const { PDFParse } = require("pdf-parse");
+const present = (cv: StoredProfile) => ({
+    fileName: cv.fileName || "CV.pdf",
+    skills: cv.skills,
+    text: cv.text,
+    updatedAt: cv.updatedAt,
+});
 
-const hf = new HfInference(process.env.HUGGINGFACE_API_KEY!);
+router.get("/me", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const cv = await getCvProfile(req.user.userId);
+    res.json({ cv: cv ? present(cv) : null });
+});
 
-router.post(
-    "/upload",
-    authMiddleware,
-    upload.single("cv"),
-    async (req: AuthRequest, res) => {
-        try {
-            if (!req.file) return res.status(400).json({ message: "No file uploaded" });
-
-            // 1️⃣ Extract text from PDF
-            const parser = new PDFParse({ data: req.file.buffer });
-            const result = await parser.getText();
-            await parser.destroy();
-            const text = result.text.trim();
-            if (!text) return res.status(400).json({ message: "Empty CV content" });
-
-            // 2️⃣ Hugging Face embedding
-            const embeddingResponse = await hf.featureExtraction({
-                model: "sentence-transformers/all-MiniLM-L6-v2",
-                inputs: text,
-            });
-
-            // Flatten embedding if necessary
-            const embeddingArray: number[] = Array.isArray(embeddingResponse[0])
-                ? (embeddingResponse[0] as number[])
-                : (embeddingResponse as number[]);
-
-            // 3️⃣ Store in MongoDB
-            await Embedding.create({
-                userId: req.user.userId,
-                type: "cv",
-                text,
-                embedding: embeddingArray,
-            });
-
-            res.json({ message: "CV processed successfully" });
-        } catch (err) {
-            console.error("CV processing error:", err);
-            res.status(500).json({
-                message: "CV processing failed",
-                error: err instanceof Error ? err.message : err,
-            });
-        }
+router.post("/upload", candidateOnly, rateLimit(10, 60_000), upload.single("cv"), async (req: AuthRequest, res: Response) => {
+    if (!req.file) return res.status(400).json({ message: "Please choose a PDF file" });
+    if (req.file.buffer.subarray(0, 1024).indexOf("%PDF-") === -1) {
+        return res.status(400).json({ message: "That file is not a PDF" });
     }
-);
+
+    let text: string;
+    const parser = new PDFParse({ data: req.file.buffer });
+    try {
+        text = (await parser.getText({ pageJoiner: "\n" })).text.trim();
+    } catch (err) {
+        console.error("[CV] Could not read PDF:", (err as Error).message);
+        return res.status(400).json({ message: "We could not read that PDF. It may be damaged or password-protected." });
+    } finally {
+        await parser.destroy();
+    }
+    if (text.length < 50) {
+        return res.status(400).json({ message: "We found no text in that PDF. If it is a scan, export your CV as a text PDF instead." });
+    }
+
+    const cv = await buildCvProfile(req.user.userId, text.slice(0, 50_000), req.file.originalname.slice(0, 120));
+    res.json({ message: "CV processed successfully", cv: present(cv) });
+});
 
 export default router;

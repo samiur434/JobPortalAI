@@ -1,74 +1,48 @@
 "use client";
 
-import { useState } from "react";
+import Link from "next/link";
+import ApplicationRow from "@/components/ApplicationRow";
+import Page from "@/components/Page";
+import { Alert, Empty, Loading } from "@/components/ui";
+import { useApi, useToken } from "@/lib/api";
+import type { Application, Job } from "@/lib/types";
 
 export default function EmployeeDashboard() {
-    const [activeTab, setActiveTab] = useState("total");
+  const token = useToken("employer");
+  const jobs = useApi<{ jobs: Job[] }>(token ? "/jobs/my-jobs" : null, "employer");
+  const apps = useApi<{ applications: Application[] }>(token ? "/jobs/applications" : null, "employer");
+  const list = apps.data?.applications ?? [];
+  const waiting = list.filter((a) => a.status === "pending").sort((a, b) => (b.matchScore ?? -1) - (a.matchScore ?? -1));
+  const error = jobs.error || apps.error;
 
-    const handleLogout = () => {
-        localStorage.removeItem("employeeToken");
-        window.location.href = "/employee/login";
-    };
+  const stats: [string, number, string][] = [
+    ["Open jobs", jobs.data?.jobs.filter((j) => j.isOpen).length ?? 0, "/employee/addedjobs"],
+    ["Waiting for review", waiting.length, "/employee/applications?status=pending"],
+    ["All applications", list.length, "/employee/applications"],
+  ];
 
-    return (
-        <div className="min-h-screen bg-gray-100">
-            {/* Navbar */}
-            <nav className="bg-blue-600 text-white p-4">
-                <div className="container mx-auto flex justify-between items-center">
-                    <h1 className="text-xl font-bold">Employee Dashboard</h1>
-                    <div className="flex space-x-4">
-                        <button
-                            onClick={() => setActiveTab("total")}
-                            className={`px-4 py-2 rounded ${activeTab === "total" ? "bg-blue-800" : "hover:bg-blue-700"}`}
-                        >
-                            Total Jobs
-                        </button>
-                        <button
-                            onClick={() => window.location.href = "/employee/addedjobs"}
-                            className="px-4 py-2 bg-purple-600 rounded hover:bg-purple-700"
-                        >
-                            Jobs You Added
-                        </button>
-                        <button
-                            onClick={() => window.location.href = "/employee/applications"}
-                            className="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700"
-                        >
-                            Applied to Your Jobs
-                        </button>
-                        <button
-                            onClick={() => window.location.href = "/employee/postjob"}
-                            className="px-4 py-2 bg-green-600 rounded hover:bg-green-700"
-                        >
-                            Post a New Job
-                        </button>
-                        <button
-                            onClick={handleLogout}
-                            className="px-4 py-2 bg-red-600 rounded hover:bg-red-700"
-                        >
-                            Logout
-                        </button>
-                    </div>
-                </div>
-            </nav>
-
-            {/* Main Content */}
-            <div className="container mx-auto p-6">
-                {activeTab === "total" && (
-                    <div>
-                        <h2 className="text-2xl font-bold mb-4">Total Jobs</h2>
-                        <p>Display all available jobs here.</p>
-                        {/* TODO: Fetch and display total jobs */}
-                    </div>
-                )}
-
-                {activeTab === "added" && (
-                    <div>
-                        <h2 className="text-2xl font-bold mb-4">Jobs You Added</h2>
-                        <p>Display jobs posted by this employee.</p>
-                        {/* TODO: Fetch and display employee's posted jobs */}
-                    </div>
-                )}
-            </div>
+  return (
+    <Page role="employer" title={jobs.data?.jobs[0]?.company ?? "Overview"}>
+      {error && <Alert>{error}</Alert>}
+      {(jobs.loading || apps.loading) && <Loading />}
+      {jobs.data && apps.data && (
+        <div className="space-y-9">
+          <div className="card grid divide-y divide-line sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+            {stats.map(([label, value, href]) => (
+              <Link key={label} href={href} className="flex items-baseline justify-between gap-3 p-5 hover:text-brand sm:block sm:p-6">
+                <span className="font-medium">{label}</span>
+                <span className="block text-3xl font-extrabold text-ink sm:mt-1 sm:text-4xl">{value}</span>
+              </Link>
+            ))}
+          </div>
+          <section>
+            <div className="mb-4 flex items-baseline justify-between"><h2 className="text-xl font-bold">Review next</h2>{waiting.length > 0 && <Link href="/employee/applications" className="link">See all applications</Link>}</div>
+            {waiting.length ? <div className="card divide-y divide-line">{waiting.slice(0, 6).map((a) => <ApplicationRow key={a._id} application={a} />)}</div>
+              : jobs.data.jobs.length ? <Empty title="Nobody is waiting for review">New applications will appear here, best match first.</Empty>
+              : <Empty title="Post your first job" action={<Link href="/employee/postjob" className="btn btn-primary">Post a job</Link>}>Applicants will be ranked against its requirements.</Empty>}
+          </section>
         </div>
-    );
+      )}
+    </Page>
+  );
 }

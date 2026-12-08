@@ -1,186 +1,61 @@
 "use client";
 
-import { useState, ChangeEvent, FormEvent } from "react";
-import { useRouter } from "next/navigation"; // Next.js router for redirect
+import { ChangeEvent, FormEvent, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import AuthShell from "@/components/AuthShell";
+import { Alert, Field } from "@/components/ui";
+import { api, errorMessage, signIn } from "@/lib/api";
 
-type Gender = "male" | "female" | "other" | "";
+const COUNTRIES = [["Bangladesh", "+880"], ["India", "+91"], ["United States / Canada", "+1"], ["United Kingdom", "+44"]];
 
 export default function RegisterPage() {
-    const router = useRouter();
+  const router = useRouter();
+  const [form, setForm] = useState({ firstName: "", lastName: "", email: "", password: "", confirmPassword: "", gender: "", countryCode: "+880", phoneNumber: "" });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const bind = (name: keyof typeof form) => ({
+    name, value: form[name], required: true, className: "field",
+    onChange: (e: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm({ ...form, [name]: e.target.value }),
+  });
 
-    const [form, setForm] = useState({
-        firstName: "",
-        lastName: "",
-        email: "",
-        password: "",
-        confirmPassword: "",
-        gender: "" as Gender,
-        countryCode: "",
-        phoneNumber: "",
-    });
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (form.password !== form.confirmPassword) return setError("The two passwords are different.");
+    setBusy(true);
+    try {
+      await api("/auth/register", { method: "POST", body: form });
+      const { token } = await api<{ token: string }>("/auth/login", { method: "POST", body: { email: form.email, password: form.password } });
+      signIn("candidate", token);
+      router.push("/dashboard/upload");
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  };
 
-    const countries = [
-        { name: "Bangladesh", code: "+880" },
-        { name: "India", code: "+91" },
-        { name: "United States", code: "+1" },
-        { name: "United Kingdom", code: "+44" },
-        { name: "Canada", code: "+1" },
-        // Add more countries as needed
-    ];
-
-    const handleChange = (e: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
-        setForm({ ...form, [e.target.name]: e.target.value });
-    };
-
-    const handleSubmit = async (e: FormEvent) => {
-        e.preventDefault();
-        if (form.password !== form.confirmPassword) {
-            alert("Passwords do not match");
-            return;
-        }
-
-        try {
-            const res = await fetch("http://localhost:5000/api/auth/register", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(form),
-            });
-
-            const data = await res.json();
-
-            if (!res.ok) {
-                // Show backend error message
-                alert(data.message || "Registration failed");
-                return;
-            }
-
-            // Success: show notification
-            alert("User registered successfully!");
-
-            // Redirect to login page
-            router.push("/user/login");
-        } catch (err) {
-            console.error("Registration error:", err);
-            alert("Failed to connect to server");
-        }
-    };
-
-    return (
-        <div className="min-h-screen flex items-center justify-center bg-gray-100">
-            <div className="bg-white p-10 rounded-lg shadow-md w-full max-w-lg">
-                <h1 className="text-2xl font-bold mb-6 text-center text-black">Register</h1>
-                <form className="flex flex-col gap-4" onSubmit={handleSubmit}>
-                    {/* Name */}
-                    <div className="flex gap-4">
-                        <input
-                            type="text"
-                            name="firstName"
-                            placeholder="First Name"
-                            value={form.firstName}
-                            onChange={handleChange}
-                            className="flex-1 p-3 border rounded text-black"
-                            required
-                        />
-                        <input
-                            type="text"
-                            name="lastName"
-                            placeholder="Last Name"
-                            value={form.lastName}
-                            onChange={handleChange}
-                            className="flex-1 p-3 border rounded text-black"
-                            required
-                        />
-                    </div>
-
-                    {/* Email */}
-                    <input
-                        type="email"
-                        name="email"
-                        placeholder="Email Address"
-                        value={form.email}
-                        onChange={handleChange}
-                        className="flex-1 p-3 border rounded text-black"
-                        required
-                    />
-
-                    {/* Password */}
-                    <input
-                        type="password"
-                        name="password"
-                        placeholder="Password"
-                        value={form.password}
-                        onChange={handleChange}
-                        className="flex-1 p-3 border rounded text-black"
-                        required
-                    />
-                    <input
-                        type="password"
-                        name="confirmPassword"
-                        placeholder="Confirm Password"
-                        value={form.confirmPassword}
-                        onChange={handleChange}
-                        className="flex-1 p-3 border rounded text-black"
-                        required
-                    />
-
-                    {/* Gender */}
-                    <select
-                        name="gender"
-                        value={form.gender}
-                        onChange={handleChange}
-                        className="flex-1 p-3 border rounded text-black"
-                        required
-                    >
-                        <option value="">Select Gender</option>
-                        <option value="male">Male</option>
-                        <option value="female">Female</option>
-                        <option value="other">Other</option>
-                    </select>
-
-                    {/* Phone Number */}
-                    <div className="flex gap-2">
-                        <select
-                            name="countryCode"
-                            value={form.countryCode}
-                            onChange={handleChange}
-                            className="w-32 p-3 border rounded text-black"
-                            required
-                        >
-                            <option value="">Select Country</option>
-                            {countries.map((country) => (
-                                <option key={country.code} value={country.code}>
-                                    {country.name} ({country.code})
-                                </option>
-                            ))}
-                        </select>
-
-                        <input
-                            type="text"
-                            name="phoneNumber"
-                            placeholder="Phone Number"
-                            value={form.phoneNumber}
-                            onChange={handleChange}
-                            className="flex-1 p-3 border rounded text-black"
-                            required
-                        />
-                    </div>
-
-                    {/* Submit */}
-                    <button
-                        type="submit"
-                        className="px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700"
-                    >
-                        Sign Up
-                    </button>
-                </form>
-
-                <p className="text-sm mt-4 text-center">
-                    Already have an account?{" "}
-                    <a href="/user/login" className="text-blue-600 hover:underline">
-                        Login
-                    </a>
-                </p>
-            </div>
+  return (
+    <AuthShell role="candidate" title="Create your account" intro="Next, you’ll add your CV and see your matches."
+      footer={<><p>Already have an account? <Link href="/user/login" className="link">Log in</Link></p><p>Hiring? <Link href="/employee/register" className="link">Create an employer account</Link></p></>}>
+      <form onSubmit={submit} className="space-y-5">
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field label="First name"><input autoComplete="given-name" {...bind("firstName")} /></Field>
+          <Field label="Last name"><input autoComplete="family-name" {...bind("lastName")} /></Field>
         </div>
-    );
+        <Field label="Email"><input type="email" autoComplete="email" {...bind("email")} /></Field>
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field label="Password" hint="At least 8 characters"><input type="password" minLength={8} autoComplete="new-password" {...bind("password")} /></Field>
+          <Field label="Repeat password"><input type="password" minLength={8} autoComplete="new-password" {...bind("confirmPassword")} /></Field>
+        </div>
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field label="Country code"><select autoComplete="tel-country-code" {...bind("countryCode")}>{COUNTRIES.map(([n, c]) => <option key={c} value={c}>{n} ({c})</option>)}</select></Field>
+          <Field label="Phone number"><input type="tel" autoComplete="tel-national" {...bind("phoneNumber")} /></Field>
+        </div>
+        <Field label="Gender" hint="Not used for matching"><select {...bind("gender")}><option value="">Select</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></Field>
+        {error && <Alert>{error}</Alert>}
+        <button disabled={busy} className="btn btn-primary w-full">{busy ? "Creating account…" : "Create account"}</button>
+      </form>
+    </AuthShell>
+  );
 }

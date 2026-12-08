@@ -1,410 +1,288 @@
-import express from "express";
+import express, { Response } from "express";
 import axios from "axios";
-import { HfInference } from "@huggingface/inference";
 import Job from "../models/Job";
-import User from "../models/Users";
 import Embedding from "../models/Embedding";
 import AppliedJob from "../models/AppliedJob";
-import { authMiddleware, AuthRequest } from "../middleware/auth";
-import { cosineSimilarity } from "../utils/similarity";
+import { AuthRequest, candidateOnly, employerOnly } from "../middleware/auth";
+import { rateLimit } from "../middleware/rateLimit";
+import { matchCvToJob } from "../services/matching";
+import { buildJobProfile, findOpenJobs, getCvProfile, getCvProfiles, getJobProfiles, openJobsFilter } from "../services/profiles";
+import { summarizeMatch } from "../services/llm";
+import { searchJobs } from "../services/search";
+import { presentJob } from "../utils/presentJob";
 
 const router = express.Router();
-const hf = new HfInference(process.env.HUGGINGFACE_API_KEY!);
 
-router.post("/post", authMiddleware, async (req: AuthRequest, res) => {
+const EDITABLE = [
+    "title", "category", "deadline", "vacancy", "age", "gender", "location", "salary", "experience",
+    "employmentStatus", "jobLocation", "requirements", "responsibilities", "companyInfo",
+] as const;
+const REQUIRED = [
+    "title", "vacancy", "location", "salary", "experience", "employmentStatus", "jobLocation",
+    "requirements", "responsibilities", "companyInfo",
+] as const;
+
+/** Reads the job form. Returns a message when something required is empty. */
+const readJobForm = (body: any): { fields: Record<string, any> } | { error: string } => {
+    const fields: Record<string, any> = {};
+    for (const key of EDITABLE) if (body?.[key] !== undefined && body[key] !== "") fields[key] = body[key];
+    const missing = REQUIRED.filter((key) => !String(fields[key] ?? "").trim());
+    if (missing.length) return { error: `Please fill in: ${missing.join(", ")}` };
+    return { fields };
+};
+
+/** Refreshes matching data. A failure is logged, not fatal: the profile is rebuilt on next use. */
+const refreshJobProfile = async (job: any) => {
     try {
-        const {
-            vacancy,
-            age,
-            location,
-            salary,
-            experience,
-            published,
-            employmentStatus,
-            gender,
-            jobLocation,
-            requirements,
-            responsibilities,
-            companyInfo,
-        } = req.body;
-
-        // Create the job
-        console.log("Creating job for user:", req.user);
-        if (!req.user || !req.user.employeeId) {
-            console.error("Missing employeeId in req.user");
-            return res.status(401).json({ message: "Invalid token data: employeeId missing" });
-        }
-
-        const newJob = new Job({
-            employeeId: req.user.employeeId, // Assuming employee token
-            vacancy,
-            age,
-            location,
-            salary,
-            experience,
-            published,
-            employmentStatus,
-            gender,
-            jobLocation,
-            requirements,
-            responsibilities,
-            companyInfo,
-        });
-
-        const savedJob = await newJob.save();
-        console.log("Job saved successfully with ID:", savedJob._id);
-
-        // Generate embeddings for job matching
-        const jobText = `
-            Job Title: ${vacancy}
-            Company: ${companyInfo}
-            Location: ${location}
-            Job Location: ${jobLocation}
-            Salary: ${salary}
-            Experience: ${experience}
-            Employment Status: ${employmentStatus}
-            Age Requirement: ${age}
-            Gender: ${gender}
-            Published: ${published}
-            Requirements: ${requirements}
-            Responsibilities: ${responsibilities}
-        `.trim();
-        console.log("Job text for embedding:", jobText.substring(0, 100) + "...");
-        console.log("Job text length:", jobText.length);
-
-        if (jobText && jobText.length > 10) {  // Ensure meaningful content
-            try {
-                console.log("Generating embeddings for job:", savedJob._id);
-                const embeddingResponse = await hf.featureExtraction({
-                    model: "sentence-transformers/all-MiniLM-L6-v2",
-                    inputs: jobText,
-                });
-
-                console.log("Raw embedding response type:", typeof embeddingResponse);
-                console.log("Raw embedding response:", Array.isArray(embeddingResponse) ? "Array" : "Not array");
-
-                let embeddingArray: number[];
-
-                if (Array.isArray(embeddingResponse)) {
-                    if (Array.isArray(embeddingResponse[0]) && typeof embeddingResponse[0][0] === 'number') {
-                        // Multiple embeddings, take first
-                        embeddingArray = embeddingResponse[0] as number[];
-                    } else if (typeof embeddingResponse[0] === 'number') {
-                        // Single embedding
-                        embeddingArray = embeddingResponse as number[];
-                    } else {
-                        throw new Error("Unexpected embedding response format");
-                    }
-                } else {
-                    throw new Error("Embedding response is not an array");
-                }
-
-                console.log("Processed embedding array length:", embeddingArray.length);
-                console.log("First 5 values:", embeddingArray.slice(0, 5));
-
-                // Store job embeddings
-                const embeddingDoc = await Embedding.create({
-                    jobId: savedJob._id,
-                    type: "job",
-                    text: jobText,
-                    embedding: embeddingArray,
-                });
-
-                console.log("Embedding stored successfully with ID:", embeddingDoc._id);
-            } catch (embeddingError) {
-                console.error("Error generating/storing embeddings:", embeddingError);
-                console.error("Error details:", embeddingError instanceof Error ? embeddingError.message : embeddingError);
-                // Don't fail the job creation if embeddings fail
-            }
-        } else {
-            console.log("Job text is too short or empty, skipping embeddings. Length:", jobText.length);
-        }
-
-        res.status(201).json({ message: "Job posted successfully", jobId: savedJob._id });
+        await buildJobProfile(job);
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: "Server error" });
+        console.error("[AI] Job saved without matching data:", (err as Error).message);
+        await Embedding.deleteMany({ jobId: job._id });
     }
+};
+
+// ---------- Public ----------
+
+router.get("/all", async (_req, res) => {
+    res.json({ jobs: (await findOpenJobs()).map(presentJob) });
 });
 
-// Get jobs posted by current employee
-router.get("/my-jobs", authMiddleware, async (req: AuthRequest, res) => {
-    try {
-        const jobs = await Job.find({ employeeId: req.user.employeeId }).sort({ createdAt: -1 });
-        res.json({ jobs });
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: "Server error" });
-    }
+router.get("/search", rateLimit(40, 60_000), async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 200);
+    if (!q) return res.json({ jobs: (await findOpenJobs()).map(presentJob), mode: "keyword" });
+    const { results, mode } = await searchJobs(q);
+    res.json({ jobs: results.map((r) => presentJob(r.job)), mode });
 });
 
-// Get all available jobs for users to apply
-router.get("/all", async (req, res) => {
-    try {
-        console.log("Fetching all jobs...");
-        const jobs = await Job.find().populate("employeeId", "companyInfo").sort({ createdAt: -1 });
-        console.log("Found jobs:", jobs.length);
-        res.json({ jobs });
-    } catch (err) {
-        console.error("Error fetching jobs:", err);
-        res.status(500).json({ message: "Server error", error: err instanceof Error ? err.message : "Unknown error" });
-    }
+// ---------- Candidate ----------
+
+/** Open jobs ranked against the candidate's CV. */
+router.get("/recommended", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const cv = await getCvProfile(req.user.userId);
+    if (!cv) return res.json({ hasCv: false, jobs: [] });
+
+    const jobs = await findOpenJobs();
+    const profiles = await getJobProfiles(jobs);
+    const ranked = jobs
+        .flatMap((job) => {
+            const profile = profiles.get(String(job._id));
+            return profile ? [{ ...presentJob(job), matchScore: matchCvToJob(profile, cv).score }] : [];
+        })
+        .sort((a, b) => b.matchScore - a.matchScore);
+    res.json({ hasCv: true, jobs: ranked });
 });
 
-// Apply for a job
-router.post("/apply", authMiddleware, async (req: AuthRequest, res) => {
+router.get("/my-applications", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const applications = await AppliedJob.find({ userId: req.user.userId })
+        .select("jobId status appliedAt updatedAt")
+        .populate({ path: "jobId", populate: { path: "employeeId", select: "companyName" } })
+        .sort({ appliedAt: -1 })
+        .lean();
+    res.json({ applications: applications.map(({ jobId, ...a }) => ({ ...a, job: jobId ? presentJob(jobId) : null })) });
+});
+
+router.post("/apply", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const jobId = String(req.body?.jobId || "");
+    const userId = req.user.userId;
+    if (!jobId) return res.status(400).json({ message: "Job ID is required" });
+
+    const job = await Job.findOne({ _id: jobId, ...openJobsFilter() });
+    if (!job) return res.status(404).json({ message: "This job is no longer accepting applications" });
+
     try {
-        const { jobId } = req.body;
-        const userId = req.user.userId;
-
-        if (!jobId) {
-            return res.status(400).json({ message: "Job ID is required" });
-        }
-
-        // Check if job exists
-        const job = await Job.findById(jobId);
-        if (!job) {
-            return res.status(404).json({ message: "Job not found" });
-        }
-
-        // Check if already applied
-        const existingApplication = await AppliedJob.findOne({ jobId, userId });
-        if (existingApplication) {
-            return res.status(400).json({ message: "You have already applied for this job" });
-        }
-
-        // Create application
-        const application = new AppliedJob({
-            jobId,
-            userId,
-            employeeId: job.employeeId,
-            status: "pending",
-        });
-
-        await application.save();
+        const application = await AppliedJob.create({ jobId, userId, employeeId: job.employeeId });
         res.status(201).json({ message: "Application submitted successfully", applicationId: application._id });
-    } catch (err) {
-        console.error("Error applying for job:", err);
-        res.status(500).json({ message: "Server error", error: err instanceof Error ? err.message : "Unknown error" });
+    } catch (err: any) {
+        if (err.code === 11000) return res.status(409).json({ message: "You have already applied for this job" });
+        throw err;
     }
 });
 
-// Get applications for employee's jobs
-router.get("/applications", authMiddleware, async (req: AuthRequest, res) => {
-    try {
-        const employeeId = req.user.employeeId;
-
-        // Get all jobs posted by this employee
-        const employeeJobs = await Job.find({ employeeId });
-        const jobIds = employeeJobs.map(job => job._id);
-
-        // Get all applications for these jobs
-        const applications = await AppliedJob.find({ jobId: { $in: jobIds } })
-            .populate("jobId", "companyInfo vacancy salary jobLocation")
-            .populate("userId", "firstName lastName email")
-            .sort({ appliedAt: -1 });
-
-        res.json({ applications });
-    } catch (err) {
-        console.error("Error fetching applications:", err);
-        res.status(500).json({ message: "Server error", error: err instanceof Error ? err.message : "Unknown error" });
-    }
+router.get("/check-applied/:jobId", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const application = await AppliedJob.exists({ jobId: req.params.jobId, userId: req.user.userId } as any);
+    res.json({ hasApplied: !!application });
 });
 
-// Check if user already applied for a job
-router.get("/check-applied/:jobId", authMiddleware, async (req: AuthRequest, res) => {
-    try {
-        const { jobId } = req.params;
-        const userId = req.user.userId;
-
-        const application = await AppliedJob.findOne({ jobId, userId });
-        res.json({ hasApplied: !!application });
-    } catch (err) {
-        console.error("Error checking application status:", err);
-        res.status(500).json({ message: "Server error" });
-    }
+/** How the candidate's own CV compares with one job. */
+router.get("/:id/match", candidateOnly, async (req: AuthRequest, res: Response) => {
+    const [job, cv] = await Promise.all([Job.findById(req.params.id).lean(), getCvProfile(req.user.userId)]);
+    if (!job) return res.status(404).json({ message: "Job not found" });
+    if (!cv) return res.json({ hasCv: false, match: null });
+    const profile = (await getJobProfiles([job])).get(String(job._id));
+    res.json({ hasCv: true, match: profile ? matchCvToJob(profile, cv) : null });
 });
 
-// Update application status
-router.put("/application/:applicationId/status", authMiddleware, async (req: AuthRequest, res) => {
-    try {
-        const { applicationId } = req.params;
-        const { status } = req.body;
-        const employeeId = req.user.employeeId;
+// ---------- Employer ----------
 
-        if (!["pending", "reviewed", "accepted", "rejected"].includes(status)) {
-            return res.status(400).json({ message: "Invalid status" });
-        }
-
-        // Verify that the application belongs to one of the employee's jobs
-        const application = await AppliedJob.findById(applicationId);
-        if (!application) {
-            return res.status(404).json({ message: "Application not found" });
-        }
-
-        if (application.employeeId.toString() !== employeeId) {
-            return res.status(403).json({ message: "Unauthorized" });
-        }
-
-        application.status = status;
-        await application.save();
-
-        console.log(`[StatusUpdate] New status: ${status}, WebhookURL: ${process.env.N8N_WEBHOOK_URL ? "Set" : "Not Set"}`);
-
-        // Trigger n8n webhook if status is accepted or rejected
-        if (["accepted", "rejected"].includes(status) && process.env.N8N_WEBHOOK_URL) {
-            console.log("[Notification] Attempting to send webhook...");
-            try {
-                const populatedApp = await AppliedJob.findById(applicationId)
-                    .populate("jobId")
-                    .populate("userId");
-
-                if (populatedApp) {
-                    const user = populatedApp.userId as any;
-                    const job = populatedApp.jobId as any;
-
-                    // Send data to n8n
-                    await axios.post(process.env.N8N_WEBHOOK_URL, {
-                        applicationId: populatedApp._id,
-                        status: status,
-                        candidateName: `${user.firstName} ${user.lastName}`,
-                        candidateEmail: user.email,
-                        jobDetails: job.requirements.substring(0, 100),
-                        location: job.location,
-                        salary: job.salary
-                    });
-                    console.log(`[Notification] Webhook sent to n8n for status: ${status}`);
-                }
-            } catch (webhookError) {
-                console.error("[Notification] Failed to send webhook to n8n:", webhookError);
-            }
-        }
-
-        res.json({ message: "Application status updated", application });
-    } catch (err) {
-        console.error("Error updating application status:", err);
-        res.status(500).json({ message: "Server error", error: err instanceof Error ? err.message : "Unknown error" });
-    }
+router.post("/post", employerOnly, async (req: AuthRequest, res: Response) => {
+    const form = readJobForm(req.body);
+    if ("error" in form) return res.status(400).json({ message: form.error });
+    const published = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const job = await new Job({ ...form.fields, published, employeeId: req.user.employeeId }).save();
+    await refreshJobProfile(job);
+    res.status(201).json({ message: "Job posted successfully", jobId: job._id });
 });
 
+router.get("/my-jobs", employerOnly, async (req: AuthRequest, res: Response) => {
+    const jobs = await Job.find({ employeeId: req.user.employeeId }).populate("employeeId", "companyName").sort({ createdAt: -1 }).lean();
+    const applications = await AppliedJob.find({ jobId: { $in: jobs.map((j) => j._id) } }).select("jobId").lean();
+    const counts = new Map<string, number>();
+    for (const a of applications) counts.set(String(a.jobId), (counts.get(String(a.jobId)) || 0) + 1);
+    res.json({ jobs: jobs.map((job) => ({ ...presentJob(job), applicationCount: counts.get(String(job._id)) || 0 })) });
+});
 
+router.get("/applications", employerOnly, async (req: AuthRequest, res: Response) => {
+    const applications = await AppliedJob.find({ employeeId: req.user.employeeId })
+        .select("-aiSummary")
+        .populate({ path: "jobId", populate: { path: "employeeId", select: "companyName" } })
+        .populate("userId", "firstName lastName email")
+        .sort({ appliedAt: -1 })
+        .lean();
 
-// Get application analysis (similarity score)
-router.get("/application/:applicationId/analysis", authMiddleware, async (req: AuthRequest, res) => {
-    try {
-        const { applicationId } = req.params;
-        const employeeId = req.user.employeeId;
+    // Skip applications whose job or candidate was deleted
+    const valid = applications.filter((a) => a.jobId && a.userId) as any[];
+    const jobs = [...new Map(valid.map((a) => [String(a.jobId._id), a.jobId])).values()];
+    const [jobProfiles, cvProfiles] = await Promise.all([getJobProfiles(jobs), getCvProfiles(valid.map((a) => a.userId._id))]);
 
-        console.log(`[Analysis] Request for Application ID: ${applicationId}`);
-        console.log(`[Analysis] Employee ID: ${employeeId}`);
+    res.json({
+        applications: valid.map((a) => {
+            const job = jobProfiles.get(String(a.jobId._id));
+            const cv = cvProfiles.get(String(a.userId._id));
+            return { ...a, jobId: presentJob(a.jobId), matchScore: job && cv ? matchCvToJob(job, cv).score : null };
+        }),
+    });
+});
 
-        // 1. Fetch Application
-        const application = await AppliedJob.findById(applicationId)
-            .populate("jobId", "companyInfo vacancy")
-            .populate("userId", "firstName lastName email");
-
-        if (!application) {
-            console.log("[Analysis] Application not found");
-            return res.status(404).json({ message: "Application not found" });
-        }
-
-        if (!application.jobId || !application.userId) {
-            console.log("[Analysis] Related Job or User not found on application object");
-            return res.status(404).json({ message: "Job or User data missing" });
-        }
-
-        // Verify ownership
-        if (application.employeeId.toString() !== employeeId) {
-            console.log("[Analysis] Unauthorized access attempt");
-            return res.status(403).json({ message: "Unauthorized" });
-        }
-
-        const jobId = application.jobId._id;
-        const userId = application.userId._id;
-
-        console.log(`[Analysis] Job ID: ${jobId}, User ID: ${userId}`);
-
-        // 2. Fetch Embeddings
-        const jobEmbedding = await Embedding.findOne({ jobId: jobId, type: "job" });
-        const cvEmbedding = await Embedding.findOne({ userId: userId, type: "cv" });
-
-        if (!jobEmbedding) console.log(`[Analysis] Job embedding NOT found for ${jobId}`);
-        else console.log(`[Analysis] Job embedding found`);
-
-        if (!cvEmbedding) console.log(`[Analysis] CV embedding NOT found for ${userId}`);
-        else console.log(`[Analysis] CV embedding found`);
-
-        let similarityScore = 0;
-        let jobText = jobEmbedding ? jobEmbedding.text : "Job details not available for comparison. (Embedding missing)";
-        let userCvText = cvEmbedding ? cvEmbedding.text : "CV details not available for comparison. (Embedding missing)";
-
-        // 3. Calculate Similarity
-        if (jobEmbedding && cvEmbedding) {
-            try {
-                similarityScore = cosineSimilarity(jobEmbedding.embedding, cvEmbedding.embedding);
-                console.log(`[Analysis] Calculated score: ${similarityScore}`);
-            } catch (calcError) {
-                console.error("[Analysis] Error calculating similarity:", calcError);
-            }
-        }
-
-        const scorePercentage = Math.round(similarityScore * 100);
-
-        // 4. Generate AI Summary (RAG)
-        let aiSummary = "No AI analysis available at this time.";
-        if (jobEmbedding && cvEmbedding) {
-            try {
-                console.log("[Analysis] Starting AI Summary generation...");
-                if (!process.env.HUGGINGFACE_API_KEY) {
-                    throw new Error("HUGGINGFACE_API_KEY is missing in .env");
-                }
-                console.log("[Analysis] HF Key prefix:", process.env.HUGGINGFACE_API_KEY.substring(0, 10));
-
-                const prompt = `Act as an expert recruiter. Compare the following Job Requirements and Candidate CV. 
-Provide a concise, 3-sentence summary explaining the match quality and highlighting one key strength and one potential gap.
-
-Job Requirements:
-${jobText.substring(0, 800)}
-
-Candidate CV:
-${userCvText.substring(0, 800)}
-
-Summary:`.trim();
-
-                const generation = await hf.chatCompletion({
-                    model: "meta-llama/Llama-3.2-1B-Instruct",
-                    messages: [
-                        { role: "user", content: prompt }
-                    ],
-                    max_tokens: 200,
-                    temperature: 0.7,
-                });
-
-                aiSummary = generation.choices[0].message.content?.trim() || "AI generated an empty response.";
-                console.log("[Analysis] AI Summary generated successfully");
-            } catch (genError: any) {
-                console.error("[Analysis] Error generating AI summary:", genError);
-
-                // Construct a detailed error for debugging
-                const status = genError.status || "Unknown";
-                const msg = genError.message || "No error message provided";
-                aiSummary = `AI Service Error (${status}): ${msg}. This usually means the model provider is temporarily down.`;
-            }
-        }
-
-        res.json({
-            similarityScore: scorePercentage,
-            jobText,
-            userCvText,
-            aiSummary,
-            applicantName: `${(application.userId as any).firstName} ${(application.userId as any).lastName}`,
-            jobTitle: (application.jobId as any).vacancy
-        });
-
-    } catch (err) {
-        console.error("[Analysis] Server error:", err);
-        res.status(500).json({ message: "Server error", error: err instanceof Error ? err.message : "Unknown error" });
+router.put("/application/:applicationId/status", employerOnly, async (req: AuthRequest, res: Response) => {
+    const { status } = req.body || {};
+    if (!["pending", "reviewed", "accepted", "rejected"].includes(status)) {
+        return res.status(400).json({ message: "Invalid status" });
     }
+    const application = await AppliedJob.findById(req.params.applicationId).select("-aiSummary");
+    if (!application) return res.status(404).json({ message: "Application not found" });
+    if (String(application.employeeId) !== req.user.employeeId) return res.status(403).json({ message: "Unauthorized" });
+
+    const changed = application.status !== status;
+    application.status = status;
+    await application.save();
+
+    // Only on a real change, so a repeated click does not email the candidate twice
+    if (changed && ["accepted", "rejected"].includes(status)) void notifyCandidate(application._id, status);
+
+    res.json({ message: "Application status updated", application });
+});
+
+/** Tells n8n about a decision so it can email the candidate. */
+async function notifyCandidate(applicationId: unknown, status: string) {
+    const url = process.env.N8N_WEBHOOK_URL;
+    if (!url) return;
+    try {
+        const application: any = await AppliedJob.findById(applicationId).populate("jobId").populate("userId").lean();
+        const { jobId: job, userId: user } = application || {};
+        if (!job || !user) return;
+        await axios.post(
+            url,
+            {
+                applicationId,
+                status,
+                candidateName: `${user.firstName} ${user.lastName}`,
+                candidateEmail: user.email,
+                jobTitle: job.title,
+                jobDetails: job.requirements.substring(0, 100),
+                location: job.location,
+                salary: job.salary,
+            },
+            { timeout: 10_000 }
+        );
+    } catch (err) {
+        console.error("[Notification] n8n webhook failed:", (err as Error).message);
+    }
+}
+
+/** Match score, evidence for each requirement, and an AI summary for one application. */
+router.get("/application/:applicationId/analysis", employerOnly, async (req: AuthRequest, res: Response) => {
+    const application: any = await AppliedJob.findById(req.params.applicationId)
+        .populate({ path: "jobId", populate: { path: "employeeId", select: "companyName" } })
+        .populate("userId", "firstName lastName email countryCode phoneNumber")
+        .lean();
+    if (!application) return res.status(404).json({ message: "Application not found" });
+    if (String(application.employeeId) !== req.user.employeeId) return res.status(403).json({ message: "Unauthorized" });
+    const { jobId: job, userId: user } = application;
+    if (!job || !user) return res.status(404).json({ message: "The job or candidate no longer exists" });
+
+    const [jobProfile, cv] = await Promise.all([
+        getJobProfiles([job]).then((m) => m.get(String(job._id))),
+        getCvProfile(user._id),
+    ]);
+    const match = jobProfile && cv ? matchCvToJob(jobProfile, cv) : null;
+
+    let summary: { text: string; model: string | null } | null = null;
+    if (match && jobProfile && cv) {
+        // Reuse the stored summary until the CV or the job changes
+        const key = `${+new Date(jobProfile.updatedAt)}-${+new Date(cv.updatedAt)}`;
+        if (application.aiSummary?.key === key) {
+            summary = { text: application.aiSummary.text, model: application.aiSummary.model };
+        } else {
+            summary = await summarizeMatch(job.title || "this role", match);
+            if (summary.model) await AppliedJob.updateOne({ _id: application._id }, { $set: { aiSummary: { ...summary, key } } });
+        }
+    }
+
+    res.json({
+        applicationId: application._id,
+        status: application.status,
+        appliedAt: application.appliedAt,
+        job: presentJob(job),
+        applicant: {
+            name: `${user.firstName} ${user.lastName}`,
+            email: user.email,
+            phone: [user.countryCode, user.phoneNumber].filter(Boolean).join(" "),
+        },
+        cvText: cv?.text ?? null,
+        match,
+        summary,
+    });
+});
+
+const findOwnJob = (req: AuthRequest) => Job.findOne({ _id: req.params.id, employeeId: req.user.employeeId } as any);
+
+router.put("/:id", employerOnly, async (req: AuthRequest, res: Response) => {
+    const job = await findOwnJob(req);
+    if (!job) return res.status(404).json({ message: "Job not found" });
+    const form = readJobForm(req.body);
+    if ("error" in form) return res.status(400).json({ message: form.error });
+    job.set(form.fields);
+    if (!form.fields.deadline) job.set("deadline", undefined);
+    await job.save();
+    await refreshJobProfile(job);
+    res.json({ message: "Job updated", job: presentJob(job.toObject()) });
+});
+
+router.patch("/:id/open", employerOnly, async (req: AuthRequest, res: Response) => {
+    const job = await findOwnJob(req);
+    if (!job) return res.status(404).json({ message: "Job not found" });
+    job.isOpen = req.body?.isOpen === true;
+    await job.save();
+    res.json({ message: job.isOpen ? "Job reopened" : "Job closed", isOpen: job.isOpen });
+});
+
+router.delete("/:id", employerOnly, async (req: AuthRequest, res: Response) => {
+    const job = await findOwnJob(req);
+    if (!job) return res.status(404).json({ message: "Job not found" });
+    // Deleting would erase the role from candidates' application history
+    if (await AppliedJob.exists({ jobId: job._id })) {
+        return res.status(409).json({ message: "This job has applications. Close it instead of deleting it." });
+    }
+    await job.deleteOne();
+    await Embedding.deleteMany({ jobId: job._id });
+    res.json({ message: "Job deleted" });
+});
+
+// Last, so it does not capture the named routes above
+router.get("/:id", async (req, res) => {
+    const job = await Job.findById(req.params.id).populate("employeeId", "companyName").lean();
+    if (!job) return res.status(404).json({ message: "Job not found" });
+    res.json({ job: presentJob(job) });
 });
 
 export default router;

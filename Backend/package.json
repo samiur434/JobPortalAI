@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "nodemon --exec ts-node src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "node --require ts-node/register --test test/matching.test.ts",
+    "seed": "ts-node src/scripts/seed.ts",
+    "backfill": "ts-node src/scripts/backfill_embeddings.ts"
   },
   "keywords": [],
   "author": "",
@@ -13,6 +16,7 @@
   "description": "",
   "dependencies": {
     "@huggingface/inference": "^4.13.5",
+    "@huggingface/transformers": "^4.3.2",
     "axios": "^1.13.2",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
